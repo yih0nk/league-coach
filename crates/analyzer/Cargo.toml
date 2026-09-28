@@ -1,0 +1,10 @@
+[package]
+name = "analyzer"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+ingest = { path = "../ingest" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
