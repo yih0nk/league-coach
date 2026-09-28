@@ -1,0 +1,19 @@
+{
+  "champion": "Jax",
+  "rank": "BRONZE",
+  "_note": "Hand-seeded Day-1 placeholder. Replaced by the offline benchmark builder's real percentiles in M4. outcome_weight is a rough guess until learned from win-correlation.",
+  "metrics": {
+    "deaths": {
+      "p50": 6.0,
+      "iqr": 3.0,
+      "lower_is_better": true,
+      "outcome_weight": 1.0
+    },
+    "cs_at_10": {
+      "p50": 62.0,
+      "iqr": 14.0,
+      "lower_is_better": false,
+      "outcome_weight": 0.7
+    }
+  }
+}
