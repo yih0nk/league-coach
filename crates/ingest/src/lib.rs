@@ -1,0 +1,216 @@
+//! Riot API ingestion: typed client + the Match-V5 / Account-V1 DTOs we consume.
+//!
+//! Only the fields the analyzer needs are modelled; everything else is ignored
+//! by serde. Regional routing defaults to `americas` (NA/BR/LAN/LAS/OCE).
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::collections::HashMap;
+
+const DEFAULT_ROUTE: &str = "americas";
+
+/// A thin, typed wrapper over the Riot HTTP API.
+pub struct RiotClient {
+    http: reqwest::Client,
+    api_key: String,
+    route: String,
+}
+
+impl RiotClient {
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            api_key: api_key.into(),
+            route: DEFAULT_ROUTE.to_string(),
+        }
+    }
+
+    /// Override the regional route (`americas` | `asia` | `europe`).
+    pub fn with_route(mut self, route: impl Into<String>) -> Self {
+        self.route = route.into();
+        self
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
+        let resp = self
+            .http
+            .get(url)
+            .header("X-Riot-Token", &self.api_key)
+            .send()
+            .await
+            .with_context(|| format!("request failed: {url}"))?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("Riot API returned {status} for {url}: {body}");
+        }
+        serde_json::from_str(&body).with_context(|| format!("failed to decode response from {url}"))
+    }
+
+    /// Resolve a Riot ID (`gameName` + `tagLine`) to an account (puuid).
+    pub async fn account_by_riot_id(&self, game_name: &str, tag_line: &str) -> Result<Account> {
+        let url = format!(
+            "https://{}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/{}/{}",
+            self.route,
+            encode(game_name),
+            encode(tag_line),
+        );
+        self.get(&url).await
+    }
+
+    /// Most recent match IDs for a puuid, newest first.
+    pub async fn match_ids(&self, puuid: &str, count: u8) -> Result<Vec<String>> {
+        let url = format!(
+            "https://{}.api.riotgames.com/lol/match/v5/matches/by-puuid/{}/ids?start=0&count={}",
+            self.route, puuid, count,
+        );
+        self.get(&url).await
+    }
+
+    pub async fn get_match(&self, match_id: &str) -> Result<Match> {
+        let url = format!(
+            "https://{}.api.riotgames.com/lol/match/v5/matches/{}",
+            self.route, match_id,
+        );
+        self.get(&url).await
+    }
+
+    pub async fn get_timeline(&self, match_id: &str) -> Result<Timeline> {
+        let url = format!(
+            "https://{}.api.riotgames.com/lol/match/v5/matches/{}/timeline",
+            self.route, match_id,
+        );
+        self.get(&url).await
+    }
+}
+
+/// Minimal percent-encoding for path segments (Riot IDs may contain spaces).
+fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub puuid: String,
+    #[serde(default)]
+    pub game_name: Option<String>,
+    #[serde(default)]
+    pub tag_line: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Match {
+    pub metadata: MatchMetadata,
+    pub info: MatchInfo,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchMetadata {
+    pub match_id: String,
+    /// puuids in participant-id order (index 0 == participantId 1).
+    pub participants: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchInfo {
+    pub game_duration: i64,
+    #[serde(default)]
+    pub game_mode: String,
+    pub participants: Vec<Participant>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Participant {
+    pub puuid: String,
+    pub participant_id: i64,
+    pub champion_name: String,
+    pub team_id: i64,
+    #[serde(default)]
+    pub team_position: String,
+    pub win: bool,
+    pub kills: i64,
+    pub deaths: i64,
+    pub assists: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Timeline {
+    pub info: TimelineInfo,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineInfo {
+    pub frame_interval: i64,
+    pub frames: Vec<Frame>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Frame {
+    pub timestamp: i64,
+    #[serde(default)]
+    pub events: Vec<Event>,
+    pub participant_frames: HashMap<String, ParticipantFrame>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParticipantFrame {
+    pub participant_id: i64,
+    pub position: Position,
+    #[serde(default)]
+    pub current_gold: i64,
+    #[serde(default)]
+    pub total_gold: i64,
+    #[serde(default)]
+    pub level: i64,
+    #[serde(default)]
+    pub xp: i64,
+    #[serde(default)]
+    pub minions_killed: i64,
+    #[serde(default)]
+    pub jungle_minions_killed: i64,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Position {
+    pub x: i64,
+    pub y: i64,
+}
+
+/// A timeline event. Fields are optional because the shape varies by `kind`;
+/// we capture the union of what the Day-1 extractors need (kills, monsters).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(default)]
+    pub killer_id: Option<i64>,
+    #[serde(default)]
+    pub victim_id: Option<i64>,
+    #[serde(default)]
+    pub assisting_participant_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub position: Option<Position>,
+    #[serde(default)]
+    pub monster_type: Option<String>,
+    #[serde(default)]
+    pub monster_sub_type: Option<String>,
+}
