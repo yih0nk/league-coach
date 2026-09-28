@@ -1,0 +1,16 @@
+[package]
+name = "cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "league-coach"
+path = "src/main.rs"
+
+[dependencies]
+ingest = { path = "../ingest" }
+analyzer = { path = "../analyzer" }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
