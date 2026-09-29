@@ -76,6 +76,7 @@ pub fn analyze(
 
     let mut findings = Vec::new();
     extract_kills(&mut findings, tl, my_id, my_team, &by_id);
+    extract_objectives(&mut findings, tl, my_id, my_team, &by_id);
 
     // Benchmark diffs are only meaningful when the game matches the bucket
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
@@ -314,6 +315,105 @@ fn cs_at(tl: &Timeline, id: i64, minute: i64) -> Option<i64> {
     Some(pf.minions_killed + pf.jungle_minions_killed)
 }
 
+/// How close (map units) you must be to an objective to count as contesting it.
+const PRESENCE_RADIUS: f64 = 2200.0;
+
+/// Objective control: for each dragon/herald/baron, did your team take it, and
+/// were you nearby to contest?
+///
+/// Presence-based only. `WARD_PLACED` events in Match-V5 carry no coordinates,
+/// so true "did you have vision on the pit" is not derivable here — that waits
+/// for the video-CV path. We report presence and say nothing we can't back up.
+fn extract_objectives(
+    findings: &mut Vec<Finding>,
+    tl: &Timeline,
+    my_id: i64,
+    my_team: i64,
+    by_id: &HashMap<i64, (String, i64)>,
+) {
+    for frame in &tl.info.frames {
+        for e in &frame.events {
+            if e.kind != "ELITE_MONSTER_KILL" {
+                continue;
+            }
+            let Some(monster) = e.monster_type.as_deref() else {
+                continue;
+            };
+            let Some((name, base)) = objective_kind(monster, e.monster_sub_type.as_deref()) else {
+                continue; // voidgrubs / horde etc. — ignored for now
+            };
+
+            // Which team took it (via the killer's team).
+            let killer_team = e.killer_id.and_then(|k| by_id.get(&k)).map(|(_, t)| *t);
+            let taken_by_us = killer_team == Some(my_team);
+
+            // Were we near the pit when it fell?
+            let present = match (position_at(tl, my_id, e.timestamp), &e.position) {
+                (Some(mine), Some(pit)) => dist(&mine, pit) <= PRESENCE_RADIUS,
+                _ => false,
+            };
+
+            if taken_by_us {
+                findings.push(Finding {
+                    category: "objective".into(),
+                    impact: 0.0,
+                    timestamp_ms: Some(e.timestamp),
+                    summary: format!("Secured {name} at {}", clock(e.timestamp)),
+                });
+            } else {
+                // Losing it hurts less if you were at least there contesting.
+                let impact = if present { base * 0.4 } else { base };
+                let where_you_were = if present {
+                    "you were contesting"
+                } else {
+                    "you were across the map"
+                };
+                findings.push(Finding {
+                    category: "objective".into(),
+                    impact,
+                    timestamp_ms: Some(e.timestamp),
+                    summary: format!("Lost {name} at {} — {where_you_were}", clock(e.timestamp)),
+                });
+            }
+        }
+    }
+}
+
+/// Map a monster type (+ optional dragon element) to a label and base impact.
+fn objective_kind(monster_type: &str, sub_type: Option<&str>) -> Option<(String, f64)> {
+    match monster_type {
+        "DRAGON" => {
+            let label = match sub_type {
+                Some(s) => format!("{} dragon", s.trim_end_matches("_DRAGON").to_ascii_lowercase()),
+                None => "dragon".to_string(),
+            };
+            Some((label, 0.6))
+        }
+        "RIFTHERALD" => Some(("rift herald".to_string(), 0.4)),
+        "BARON_NASHOR" => Some(("baron".to_string(), 0.9)),
+        _ => None,
+    }
+}
+
+/// A participant's position at the frame nearest `ts`.
+fn position_at(tl: &Timeline, id: i64, ts: i64) -> Option<Position> {
+    let frame = tl
+        .info
+        .frames
+        .iter()
+        .min_by_key(|f| (f.timestamp - ts).abs())?;
+    frame
+        .participant_frames
+        .get(&id.to_string())
+        .map(|pf| pf.position.clone())
+}
+
+fn dist(a: &Position, b: &Position) -> f64 {
+    let dx = (a.x - b.x) as f64;
+    let dy = (a.y - b.y) as f64;
+    (dx * dx + dy * dy).sqrt()
+}
+
 fn is_lane(role: &str) -> bool {
     matches!(role, "TOP" | "MIDDLE" | "BOTTOM" | "UTILITY")
 }
@@ -343,7 +443,8 @@ fn pos_str(p: &Option<Position>) -> String {
 mod tests {
     use super::*;
     use ingest::{
-        Event, Frame, Match, MatchInfo, MatchMetadata, Participant, Timeline, TimelineInfo,
+        Event, Frame, Match, MatchInfo, MatchMetadata, Participant, ParticipantFrame, Position,
+        Timeline, TimelineInfo,
     };
 
     fn kill(ts: i64, killer: i64, victim: i64) -> Event {
@@ -356,6 +457,46 @@ mod tests {
             position: None,
             monster_type: None,
             monster_sub_type: None,
+        }
+    }
+
+    fn elite(ts: i64, killer: i64, monster: &str, sub: Option<&str>, x: i64, y: i64) -> Event {
+        Event {
+            kind: "ELITE_MONSTER_KILL".into(),
+            timestamp: ts,
+            killer_id: Some(killer),
+            victim_id: None,
+            assisting_participant_ids: None,
+            position: Some(Position { x, y }),
+            monster_type: Some(monster.into()),
+            monster_sub_type: sub.map(Into::into),
+        }
+    }
+
+    /// A frame at `ts` placing each `(id, (x, y))` at that position.
+    fn frame_at(ts: i64, positions: &[(i64, (i64, i64))], events: Vec<Event>) -> Frame {
+        let participant_frames = positions
+            .iter()
+            .map(|(id, (x, y))| {
+                (
+                    id.to_string(),
+                    ParticipantFrame {
+                        participant_id: *id,
+                        position: Position { x: *x, y: *y },
+                        current_gold: 0,
+                        total_gold: 0,
+                        level: 0,
+                        xp: 0,
+                        minions_killed: 0,
+                        jungle_minions_killed: 0,
+                    },
+                )
+            })
+            .collect();
+        Frame {
+            timestamp: ts,
+            events,
+            participant_frames,
         }
     }
 
@@ -469,6 +610,65 @@ mod tests {
 
         let death = report.findings.iter().find(|f| f.category == "death").unwrap();
         assert!(death.summary.contains("teamfight"), "death was inside the fight");
+    }
+
+    #[test]
+    fn objectives_flag_losses_and_credit_secures() {
+        let parts = vec![
+            participant(1, "Jax", 100, "JUNGLE"), // us
+            participant(6, "Elise", 200, "JUNGLE"),
+        ];
+        let m = Match {
+            metadata: MatchMetadata {
+                match_id: "TEST_OBJ".into(),
+                participants: parts.iter().map(|p| p.puuid.clone()).collect(),
+            },
+            info: MatchInfo {
+                game_duration: 1800,
+                game_mode: "CLASSIC".into(),
+                participants: parts,
+            },
+        };
+        let tl = Timeline {
+            info: TimelineInfo {
+                frame_interval: 60_000,
+                frames: vec![
+                    // We take dragon and we're standing on the pit.
+                    frame_at(
+                        600_000,
+                        &[(1, (9_800, 4_400))],
+                        vec![elite(600_000, 1, "DRAGON", Some("FIRE_DRAGON"), 9_866, 4_414)],
+                    ),
+                    // Enemy takes baron while we're bot-side.
+                    frame_at(
+                        1_200_000,
+                        &[(1, (2_000, 2_000))],
+                        vec![elite(1_200_000, 6, "BARON_NASHOR", None, 4_400, 10_400)],
+                    ),
+                ],
+            },
+        };
+
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert_eq!(count(&report, "objective"), 2);
+
+        let baron = report
+            .findings
+            .iter()
+            .find(|f| f.summary.contains("baron"))
+            .unwrap();
+        assert!(baron.summary.contains("Lost"));
+        assert!(baron.summary.contains("across the map"));
+        assert!(baron.impact > 0.8, "uncontested baron loss ranks high");
+
+        let dragon = report
+            .findings
+            .iter()
+            .find(|f| f.summary.contains("dragon"))
+            .unwrap();
+        assert!(dragon.summary.contains("Secured"));
+        assert!(dragon.summary.contains("fire dragon"));
+        assert_eq!(dragon.impact, 0.0);
     }
 
     #[test]
