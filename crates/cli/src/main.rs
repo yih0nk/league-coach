@@ -14,6 +14,9 @@ const SEED_BENCHMARK: &str = include_str!("../../../data/benchmark_seed.json");
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Load a local .env if present; real environment variables still win.
+    let _ = dotenvy::dotenv();
+
     let mut args = std::env::args().skip(1);
     let riot_id = args
         .next()
