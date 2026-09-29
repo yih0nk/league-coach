@@ -77,6 +77,7 @@ pub fn analyze(
     let mut findings = Vec::new();
     extract_kills(&mut findings, tl, my_id, my_team, &by_id);
     extract_objectives(&mut findings, tl, my_id, my_team, &by_id);
+    extract_jax_timing(&mut findings, me, tl, my_id);
 
     // Benchmark diffs are only meaningful when the game matches the bucket
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
@@ -315,6 +316,124 @@ fn cs_at(tl: &Timeline, id: i64, minute: i64) -> Option<i64> {
     Some(pf.minions_killed + pf.jungle_minions_killed)
 }
 
+// Jax build spikes (Data Dragon item ids).
+const SHEEN: i64 = 3057;
+const TRINITY_FORCE: i64 = 3078;
+/// Completed boots (buying these before Sheen delays the first spike).
+const BOOTS_UPGRADES: [i64; 4] = [3006, 3047, 3111, 3158];
+const SHEEN_TARGET_MS: i64 = 660_000; // ~11:00
+const TRINITY_TARGET_MS: i64 = 990_000; // ~16:30
+
+/// Jax-specific item and skill-order timing. Gated on champion == Jax; a no-op
+/// for anyone else, so it never fires on the wrong champion.
+fn extract_jax_timing(findings: &mut Vec<Finding>, me: &ingest::Participant, tl: &Timeline, my_id: i64) {
+    if !me.champion_name.eq_ignore_ascii_case("Jax") {
+        return;
+    }
+
+    // First purchase time of a given item, for us.
+    let first_purchase = |item: i64| -> Option<i64> {
+        tl.info
+            .frames
+            .iter()
+            .flat_map(|f| &f.events)
+            .filter(|e| e.kind == "ITEM_PURCHASED" && e.participant_id == Some(my_id))
+            .filter(|e| e.item_id == Some(item))
+            .map(|e| e.timestamp)
+            .min()
+    };
+    let first_boots = BOOTS_UPGRADES
+        .iter()
+        .filter_map(|b| first_purchase(*b))
+        .min();
+    let sheen = first_purchase(SHEEN);
+    let trinity = first_purchase(TRINITY_FORCE);
+
+    // Boots completed before Sheen — Sheen is the earlier power spike.
+    if let Some(boots_ts) = first_boots {
+        let sheen_after = sheen.map(|s| s > boots_ts).unwrap_or(true);
+        if sheen_after {
+            findings.push(Finding {
+                category: "item".into(),
+                impact: 0.35,
+                timestamp_ms: Some(boots_ts),
+                summary: format!(
+                    "Finished boots at {} before Sheen — Sheen is your first power spike, buy it first",
+                    clock(boots_ts)
+                ),
+            });
+        }
+    }
+
+    // Sheen late.
+    if let Some(ts) = sheen {
+        if ts > SHEEN_TARGET_MS {
+            findings.push(Finding {
+                category: "item".into(),
+                impact: 0.3,
+                timestamp_ms: Some(ts),
+                summary: format!("Sheen finished at {} — aim for ~8–10:00", clock(ts)),
+            });
+        }
+    }
+
+    // Trinity Force late (or never).
+    match trinity {
+        Some(ts) if ts > TRINITY_TARGET_MS => findings.push(Finding {
+            category: "item".into(),
+            impact: 0.4,
+            timestamp_ms: Some(ts),
+            summary: format!("Trinity Force finished at {} — aim for ~15:00", clock(ts)),
+        }),
+        None if game_len_ms(tl) > 1_200_000 => findings.push(Finding {
+            category: "item".into(),
+            impact: 0.5,
+            timestamp_ms: None,
+            summary: "No Trinity Force by end — your core first item never came online".into(),
+        }),
+        _ => {}
+    }
+
+    // Skill max order: flag maxing W (Empower) first — Jax wants Q or E.
+    if let Some(slot) = first_ability_to_five(tl, my_id) {
+        if slot == 2 {
+            findings.push(Finding {
+                category: "skill".into(),
+                impact: 0.2,
+                timestamp_ms: None,
+                summary: "Maxed W (Empower) first — Jax usually maxes Q or E first".into(),
+            });
+        }
+    }
+}
+
+/// Which basic ability (1=Q, 2=W, 3=E) reached 5 points first, by the timestamp
+/// of its 5th level-up.
+fn first_ability_to_five(tl: &Timeline, my_id: i64) -> Option<i64> {
+    let mut counts: HashMap<i64, i64> = HashMap::new();
+    let mut fifth: HashMap<i64, i64> = HashMap::new();
+    for e in tl.info.frames.iter().flat_map(|f| &f.events) {
+        if e.kind != "SKILL_LEVEL_UP" || e.participant_id != Some(my_id) {
+            continue;
+        }
+        let Some(slot) = e.skill_slot else { continue };
+        if slot == 4 {
+            continue; // R is always maxed on cooldown; not a leak
+        }
+        let c = counts.entry(slot).or_default();
+        *c += 1;
+        if *c == 5 {
+            fifth.entry(slot).or_insert(e.timestamp);
+        }
+    }
+    fifth.into_iter().min_by_key(|(_, ts)| *ts).map(|(slot, _)| slot)
+}
+
+/// Approximate game length from the last timeline frame.
+fn game_len_ms(tl: &Timeline) -> i64 {
+    tl.info.frames.last().map(|f| f.timestamp).unwrap_or(0)
+}
+
 /// How close (map units) you must be to an objective to count as contesting it.
 const PRESENCE_RADIUS: f64 = 2200.0;
 
@@ -447,29 +566,54 @@ mod tests {
         Timeline, TimelineInfo,
     };
 
-    fn kill(ts: i64, killer: i64, victim: i64) -> Event {
+    /// A CHAMPION_KILL / ELITE_MONSTER_KILL base with all optional fields cleared.
+    fn event(kind: &str, ts: i64) -> Event {
         Event {
-            kind: "CHAMPION_KILL".into(),
+            kind: kind.into(),
             timestamp: ts,
-            killer_id: Some(killer),
-            victim_id: Some(victim),
+            killer_id: None,
+            victim_id: None,
             assisting_participant_ids: None,
             position: None,
             monster_type: None,
             monster_sub_type: None,
+            participant_id: None,
+            item_id: None,
+            skill_slot: None,
+        }
+    }
+
+    fn kill(ts: i64, killer: i64, victim: i64) -> Event {
+        Event {
+            killer_id: Some(killer),
+            victim_id: Some(victim),
+            ..event("CHAMPION_KILL", ts)
         }
     }
 
     fn elite(ts: i64, killer: i64, monster: &str, sub: Option<&str>, x: i64, y: i64) -> Event {
         Event {
-            kind: "ELITE_MONSTER_KILL".into(),
-            timestamp: ts,
             killer_id: Some(killer),
-            victim_id: None,
-            assisting_participant_ids: None,
             position: Some(Position { x, y }),
             monster_type: Some(monster.into()),
             monster_sub_type: sub.map(Into::into),
+            ..event("ELITE_MONSTER_KILL", ts)
+        }
+    }
+
+    fn purchase(ts: i64, pid: i64, item: i64) -> Event {
+        Event {
+            participant_id: Some(pid),
+            item_id: Some(item),
+            ..event("ITEM_PURCHASED", ts)
+        }
+    }
+
+    fn skillup(ts: i64, pid: i64, slot: i64) -> Event {
+        Event {
+            participant_id: Some(pid),
+            skill_slot: Some(slot),
+            ..event("SKILL_LEVEL_UP", ts)
         }
     }
 
@@ -669,6 +813,45 @@ mod tests {
         assert!(dragon.summary.contains("Secured"));
         assert!(dragon.summary.contains("fire dragon"));
         assert_eq!(dragon.impact, 0.0);
+    }
+
+    #[test]
+    fn jax_timing_flags_late_sheen_and_boots_first() {
+        let parts = vec![participant(1, "Jax", 100, "JUNGLE")];
+        // Boots upgrade (3006) at 9:00, Sheen (3057) only at 12:00 — both leaks.
+        let events = vec![
+            purchase(540_000, 1, 3006),
+            purchase(720_000, 1, SHEEN),
+        ];
+        let (m, tl) = game(parts, events);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+
+        let items: Vec<_> = report.findings.iter().filter(|f| f.category == "item").collect();
+        assert!(items.iter().any(|f| f.summary.contains("before Sheen")));
+        assert!(items.iter().any(|f| f.summary.contains("Sheen finished")));
+    }
+
+    #[test]
+    fn jax_timing_flags_maxing_w_first() {
+        let parts = vec![participant(1, "Jax", 100, "JUNGLE")];
+        // W (slot 2) reaches 5 points before any other ability.
+        let mut events = Vec::new();
+        for i in 0..5 {
+            events.push(skillup(60_000 * (i + 1), 1, 2));
+        }
+        let (m, tl) = game(parts, events);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert!(report.findings.iter().any(|f| f.category == "skill" && f.summary.contains("Maxed W")));
+    }
+
+    #[test]
+    fn jax_timing_is_noop_for_other_champions() {
+        let parts = vec![participant(1, "Nautilus", 100, "UTILITY")];
+        let events = vec![purchase(540_000, 1, 3006)];
+        let (m, tl) = game(parts, events);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert_eq!(count(&report, "item"), 0);
+        assert_eq!(count(&report, "skill"), 0);
     }
 
     #[test]
