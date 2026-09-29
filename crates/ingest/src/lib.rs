@@ -213,4 +213,13 @@ pub struct Event {
     pub monster_type: Option<String>,
     #[serde(default)]
     pub monster_sub_type: Option<String>,
+    /// Actor for participant-scoped events (ITEM_PURCHASED, SKILL_LEVEL_UP, ...).
+    #[serde(default)]
+    pub participant_id: Option<i64>,
+    /// Data Dragon item id (ITEM_PURCHASED / ITEM_SOLD / ITEM_DESTROYED).
+    #[serde(default)]
+    pub item_id: Option<i64>,
+    /// Ability leveled (SKILL_LEVEL_UP): 1=Q, 2=W, 3=E, 4=R.
+    #[serde(default)]
+    pub skill_slot: Option<i64>,
 }
