@@ -109,7 +109,27 @@ pub fn analyze(
     })
 }
 
-/// Deaths (ground truth) and gank participation, from CHAMPION_KILL events.
+/// Two kills more than this far apart belong to different clusters.
+const FIGHT_GAP_MS: i64 = 10_000;
+/// A cluster is a teamfight only once it reaches this many total kills.
+const FIGHT_MIN_KILLS: usize = 3;
+
+/// A window of clustered kills treated as one teamfight.
+struct Fight {
+    start: i64,
+    end: i64,
+    total_kills: usize,
+}
+
+impl Fight {
+    fn contains(&self, ts: i64) -> bool {
+        ts >= self.start && ts <= self.end
+    }
+}
+
+/// Deaths (ground truth), plus kill participation classified as either genuine
+/// solo/duo ganks or teamfights — so a chaotic 5-kill fight reads as one event,
+/// not six fake "ganks".
 fn extract_kills(
     findings: &mut Vec<Finding>,
     tl: &Timeline,
@@ -117,44 +137,112 @@ fn extract_kills(
     my_team: i64,
     by_id: &HashMap<i64, (String, i64)>,
 ) {
-    for frame in &tl.info.frames {
-        for e in &frame.events {
-            if e.kind != "CHAMPION_KILL" {
-                continue;
-            }
-            if e.victim_id == Some(my_id) {
-                findings.push(Finding {
-                    category: "death".into(),
-                    impact: 1.0,
-                    timestamp_ms: Some(e.timestamp),
-                    summary: format!("Died at {}{}", clock(e.timestamp), pos_str(&e.position)),
-                });
-            }
+    let kills: Vec<&ingest::Event> = tl
+        .info
+        .frames
+        .iter()
+        .flat_map(|f| &f.events)
+        .filter(|e| e.kind == "CHAMPION_KILL")
+        .collect();
 
-            let participated = e.killer_id == Some(my_id)
-                || e.assisting_participant_ids
-                    .as_ref()
-                    .is_some_and(|a| a.contains(&my_id));
-            if participated {
-                if let Some(vid) = e.victim_id {
-                    if let Some((role, team)) = by_id.get(&vid) {
-                        if *team != my_team && is_lane(role) {
-                            findings.push(Finding {
-                                category: "gank".into(),
-                                impact: 0.0,
-                                timestamp_ms: Some(e.timestamp),
-                                summary: format!(
-                                    "Gank kill in {} at {}",
-                                    lane_name(role),
-                                    clock(e.timestamp)
-                                ),
-                            });
-                        }
+    let fights = detect_fights(&kills);
+    let in_fight = |ts: i64| fights.iter().any(|f| f.contains(ts));
+
+    for e in &kills {
+        if e.victim_id == Some(my_id) {
+            let ctx = if in_fight(e.timestamp) {
+                " — in a teamfight"
+            } else {
+                ""
+            };
+            findings.push(Finding {
+                category: "death".into(),
+                impact: 1.0,
+                timestamp_ms: Some(e.timestamp),
+                summary: format!("Died at {}{}{ctx}", clock(e.timestamp), pos_str(&e.position)),
+            });
+        }
+
+        let participated = e.killer_id == Some(my_id)
+            || e.assisting_participant_ids
+                .as_ref()
+                .is_some_and(|a| a.contains(&my_id));
+        if participated && !in_fight(e.timestamp) {
+            if let Some(vid) = e.victim_id {
+                if let Some((role, team)) = by_id.get(&vid) {
+                    if *team != my_team && is_lane(role) {
+                        findings.push(Finding {
+                            category: "gank".into(),
+                            impact: 0.0,
+                            timestamp_ms: Some(e.timestamp),
+                            summary: format!(
+                                "Gank kill in {} at {}",
+                                lane_name(role),
+                                clock(e.timestamp)
+                            ),
+                        });
                     }
                 }
             }
         }
     }
+
+    // Summarize each teamfight we took part in as a single finding.
+    for fight in &fights {
+        let mine = kills
+            .iter()
+            .filter(|e| fight.contains(e.timestamp))
+            .filter(|e| {
+                e.killer_id == Some(my_id)
+                    || e.assisting_participant_ids
+                        .as_ref()
+                        .is_some_and(|a| a.contains(&my_id))
+            })
+            .count();
+        if mine > 0 {
+            findings.push(Finding {
+                category: "teamfight".into(),
+                impact: 0.0,
+                timestamp_ms: Some(fight.start),
+                summary: format!(
+                    "Teamfight {}–{}: {} kills total, you were in {}",
+                    clock(fight.start),
+                    clock(fight.end),
+                    fight.total_kills,
+                    mine
+                ),
+            });
+        }
+    }
+}
+
+/// Cluster kills by time (gap <= `FIGHT_GAP_MS`); clusters with at least
+/// `FIGHT_MIN_KILLS` kills are teamfights. `kills` need not be pre-sorted.
+fn detect_fights(kills: &[&ingest::Event]) -> Vec<Fight> {
+    let mut times: Vec<i64> = kills.iter().map(|e| e.timestamp).collect();
+    times.sort_unstable();
+
+    let mut fights = Vec::new();
+    let mut i = 0;
+    while i < times.len() {
+        let start = times[i];
+        let mut end = start;
+        let mut count = 1;
+        while i + 1 < times.len() && times[i + 1] - end <= FIGHT_GAP_MS {
+            end = times[i + 1];
+            count += 1;
+            i += 1;
+        }
+        if count >= FIGHT_MIN_KILLS {
+            fights.push(Fight {
+                start,
+                end,
+                total_kills: count,
+            });
+        }
+        i += 1;
+    }
+    fights
 }
 
 /// Diff scalar metrics against the benchmark and emit ranked findings.
@@ -248,5 +336,149 @@ fn pos_str(p: &Option<Position>) -> String {
     match p {
         Some(p) => format!(" (map {}, {})", p.x, p.y),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ingest::{
+        Event, Frame, Match, MatchInfo, MatchMetadata, Participant, Timeline, TimelineInfo,
+    };
+
+    fn kill(ts: i64, killer: i64, victim: i64) -> Event {
+        Event {
+            kind: "CHAMPION_KILL".into(),
+            timestamp: ts,
+            killer_id: Some(killer),
+            victim_id: Some(victim),
+            assisting_participant_ids: None,
+            position: None,
+            monster_type: None,
+            monster_sub_type: None,
+        }
+    }
+
+    fn refs(events: &[Event]) -> Vec<&Event> {
+        events.iter().collect()
+    }
+
+    fn participant(id: i64, champ: &str, team: i64, role: &str) -> Participant {
+        Participant {
+            puuid: format!("p{id}"),
+            participant_id: id,
+            champion_name: champ.into(),
+            team_id: team,
+            team_position: role.into(),
+            win: true,
+            kills: 0,
+            deaths: 0,
+            assists: 0,
+        }
+    }
+
+    fn game(parts: Vec<Participant>, events: Vec<Event>) -> (Match, Timeline) {
+        let m = Match {
+            metadata: MatchMetadata {
+                match_id: "TEST_1".into(),
+                participants: parts.iter().map(|p| p.puuid.clone()).collect(),
+            },
+            info: MatchInfo {
+                game_duration: 1800,
+                game_mode: "CLASSIC".into(),
+                participants: parts,
+            },
+        };
+        let tl = Timeline {
+            info: TimelineInfo {
+                frame_interval: 60_000,
+                frames: vec![Frame {
+                    timestamp: 0,
+                    events,
+                    participant_frames: HashMap::new(),
+                }],
+            },
+        };
+        (m, tl)
+    }
+
+    fn jax_bucket() -> Benchmark {
+        Benchmark {
+            champion: "Jax".into(),
+            rank: "BRONZE".into(),
+            role: "JUNGLE".into(),
+            metrics: HashMap::new(),
+        }
+    }
+
+    fn count(report: &LeakReport, category: &str) -> usize {
+        report.findings.iter().filter(|f| f.category == category).count()
+    }
+
+    #[test]
+    fn detect_fights_groups_clustered_kills() {
+        let evs = vec![kill(1_000, 1, 6), kill(3_000, 1, 7), kill(5_000, 1, 8)];
+        let fights = detect_fights(&refs(&evs));
+        assert_eq!(fights.len(), 1);
+        assert_eq!(fights[0].total_kills, 3);
+    }
+
+    #[test]
+    fn detect_fights_ignores_spaced_out_kills() {
+        // Two kills, far apart: neither cluster reaches FIGHT_MIN_KILLS.
+        let evs = vec![kill(1_000, 1, 6), kill(60_000, 1, 7)];
+        assert!(detect_fights(&refs(&evs)).is_empty());
+    }
+
+    #[test]
+    fn detect_fights_separates_distant_clusters() {
+        let evs = vec![
+            kill(1_000, 1, 6),
+            kill(2_000, 1, 7),
+            kill(3_000, 1, 8),
+            kill(600_000, 1, 6),
+            kill(601_000, 1, 7),
+            kill(602_000, 1, 8),
+        ];
+        assert_eq!(detect_fights(&refs(&evs)).len(), 2);
+    }
+
+    #[test]
+    fn analyze_separates_solo_gank_from_teamfight() {
+        let parts = vec![
+            participant(1, "Jax", 100, "JUNGLE"), // us
+            participant(6, "Ahri", 200, "MIDDLE"),
+            participant(7, "Ezreal", 200, "BOTTOM"),
+            participant(8, "Garen", 200, "TOP"),
+        ];
+        let events = vec![
+            // isolated solo gank on mid
+            kill(120_000, 1, 6),
+            // a teamfight: three kills within ~10s, we're in it
+            kill(300_000, 1, 6),
+            kill(302_000, 7, 1), // our death, inside the fight
+            kill(304_000, 1, 8),
+        ];
+        let (m, tl) = game(parts, events);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+
+        assert_eq!(count(&report, "gank"), 1, "the isolated pick is a gank");
+        assert_eq!(count(&report, "teamfight"), 1, "the cluster is one fight");
+        assert_eq!(count(&report, "death"), 1);
+        assert_eq!(count(&report, "note"), 0, "Jax JUNGLE matches the bucket");
+
+        let death = report.findings.iter().find(|f| f.category == "death").unwrap();
+        assert!(death.summary.contains("teamfight"), "death was inside the fight");
+    }
+
+    #[test]
+    fn analyze_notes_when_bucket_mismatches() {
+        let parts = vec![
+            participant(1, "Nautilus", 100, "UTILITY"), // us, not the bucket
+            participant(6, "Ahri", 200, "MIDDLE"),
+        ];
+        let (m, tl) = game(parts, vec![]);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert_eq!(count(&report, "note"), 1);
     }
 }
