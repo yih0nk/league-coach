@@ -36,6 +36,9 @@ pub struct Finding {
 pub struct Benchmark {
     pub champion: String,
     pub rank: String,
+    /// Riot `teamPosition` this bucket is for (e.g. `JUNGLE`).
+    #[serde(default)]
+    pub role: String,
     pub metrics: HashMap<String, MetricBench>,
 }
 
@@ -73,7 +76,23 @@ pub fn analyze(
 
     let mut findings = Vec::new();
     extract_kills(&mut findings, tl, my_id, my_team, &by_id);
-    extract_benchmark_diffs(&mut findings, me, tl, my_id, bench);
+
+    // Benchmark diffs are only meaningful when the game matches the bucket
+    // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
+    // them and say so rather than emitting garbage.
+    if me.champion_name.eq_ignore_ascii_case(&bench.champion) && me.team_position == bench.role {
+        extract_benchmark_diffs(&mut findings, me, tl, my_id, bench);
+    } else {
+        findings.push(Finding {
+            category: "note".into(),
+            impact: 0.0,
+            timestamp_ms: None,
+            summary: format!(
+                "No benchmark for {} {} — event analysis only (benchmark bucket is {} {})",
+                me.champion_name, me.team_position, bench.champion, bench.role
+            ),
+        });
+    }
 
     findings.sort_by(|a, b| {
         b.impact

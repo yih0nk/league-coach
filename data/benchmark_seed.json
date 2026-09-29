@@ -1,6 +1,7 @@
 {
   "champion": "Jax",
   "rank": "BRONZE",
+  "role": "JUNGLE",
   "_note": "Hand-seeded Day-1 placeholder. Replaced by the offline benchmark builder's real percentiles in M4. outcome_weight is a rough guess until learned from win-correlation.",
   "metrics": {
     "deaths": {
