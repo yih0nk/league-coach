@@ -78,6 +78,7 @@ pub fn analyze(
     extract_kills(&mut findings, tl, my_id, my_team, &by_id);
     extract_objectives(&mut findings, tl, my_id, my_team, &by_id);
     extract_jax_timing(&mut findings, me, tl, my_id);
+    extract_pathing(&mut findings, me, tl, my_id);
 
     // Benchmark diffs are only meaningful when the game matches the bucket
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
@@ -432,6 +433,104 @@ fn first_ability_to_five(tl: &Timeline, my_id: i64) -> Option<i64> {
 /// Approximate game length from the last timeline frame.
 fn game_len_ms(tl: &Timeline) -> i64 {
     tl.info.frames.last().map(|f| f.timestamp).unwrap_or(0)
+}
+
+/// A jungle camp location on Summoner's Rift (approximate map coordinates).
+struct Camp {
+    name: &'static str,
+    side: &'static str,
+    x: i64,
+    y: i64,
+}
+
+#[rustfmt::skip]
+const CAMPS: &[Camp] = &[
+    // Blue side (bottom-left)
+    Camp { name: "Blue Buff", side: "blue", x: 3821, y: 8101 },
+    Camp { name: "Gromp",     side: "blue", x: 2160, y: 8439 },
+    Camp { name: "Wolves",    side: "blue", x: 3650, y: 6514 },
+    Camp { name: "Raptors",   side: "blue", x: 7050, y: 5324 },
+    Camp { name: "Red Buff",  side: "blue", x: 7461, y: 3606 },
+    Camp { name: "Krugs",     side: "blue", x: 8599, y: 2601 },
+    // Red side (top-right)
+    Camp { name: "Blue Buff", side: "red",  x: 11060, y: 6900 },
+    Camp { name: "Gromp",     side: "red",  x: 12780, y: 6510 },
+    Camp { name: "Wolves",    side: "red",  x: 11160, y: 8456 },
+    Camp { name: "Raptors",   side: "red",  x: 7820,  y: 9630 },
+    Camp { name: "Red Buff",  side: "red",  x: 7351,  y: 11336 },
+    Camp { name: "Krugs",     side: "red",  x: 6250,  y: 12343 },
+    // River scuttle spawns
+    Camp { name: "Scuttle",   side: "river", x: 4400,  y: 9700 },
+    Camp { name: "Scuttle",   side: "river", x: 10500, y: 5200 },
+];
+
+/// Within this distance of a camp, a position reads as "at that camp".
+const CAMP_RADIUS: f64 = 1600.0;
+/// Reconstruct the route only over the opening (first clear window).
+const EARLY_WINDOW_MS: i64 = 240_000; // 4:00
+
+/// Jungle pathing: starting side and an approximate early route.
+///
+/// Honest about the data: per-minute frames can't pin exact camp order, so the
+/// route is labelled approximate with a confidence derived from how often we
+/// were actually sitting on a camp. The clear-speed *leak* waits for M4's real
+/// benchmark rather than a guessed CS threshold.
+fn extract_pathing(findings: &mut Vec<Finding>, me: &ingest::Participant, tl: &Timeline, my_id: i64) {
+    if me.team_position != "JUNGLE" {
+        return;
+    }
+
+    let mut route: Vec<&str> = Vec::new();
+    let mut start_side: Option<&str> = None;
+    let (mut near, mut total) = (0u32, 0u32);
+
+    for frame in &tl.info.frames {
+        if frame.timestamp == 0 || frame.timestamp > EARLY_WINDOW_MS {
+            continue;
+        }
+        let Some(pf) = frame.participant_frames.get(&my_id.to_string()) else {
+            continue;
+        };
+        total += 1;
+        if let Some(camp) = nearest_camp(&pf.position) {
+            near += 1;
+            start_side.get_or_insert(camp.side);
+            if route.last() != Some(&camp.name) {
+                route.push(camp.name);
+            }
+        }
+    }
+
+    if route.is_empty() || total == 0 {
+        return;
+    }
+
+    let confidence = match near as f64 / total as f64 {
+        r if r >= 0.75 => "high",
+        r if r >= 0.4 => "medium",
+        _ => "low",
+    };
+    let side = start_side.unwrap_or("unknown");
+
+    findings.push(Finding {
+        category: "pathing".into(),
+        impact: 0.0,
+        timestamp_ms: Some(0),
+        summary: format!(
+            "Started {side} side; early route (approx, {confidence} confidence): {}",
+            route.join(" → ")
+        ),
+    });
+}
+
+/// Nearest camp within `CAMP_RADIUS`, if any.
+fn nearest_camp(pos: &Position) -> Option<&'static Camp> {
+    CAMPS
+        .iter()
+        .map(|c| (c, dist(pos, &Position { x: c.x, y: c.y })))
+        .filter(|(_, d)| *d <= CAMP_RADIUS)
+        .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(c, _)| c)
 }
 
 /// How close (map units) you must be to an objective to count as contesting it.
@@ -852,6 +951,51 @@ mod tests {
         let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
         assert_eq!(count(&report, "item"), 0);
         assert_eq!(count(&report, "skill"), 0);
+    }
+
+    #[test]
+    fn pathing_reconstructs_start_side_and_route() {
+        let parts = vec![participant(1, "Jax", 100, "JUNGLE")];
+        let tl = Timeline {
+            info: TimelineInfo {
+                frame_interval: 60_000,
+                frames: vec![
+                    frame_at(60_000, &[(1, (3821, 8101))], vec![]),  // Blue Buff
+                    frame_at(120_000, &[(1, (2160, 8439))], vec![]), // Gromp
+                    frame_at(180_000, &[(1, (3650, 6514))], vec![]), // Wolves
+                    frame_at(240_000, &[(1, (7050, 5324))], vec![]), // Raptors
+                ],
+            },
+        };
+        let m = Match {
+            metadata: MatchMetadata {
+                match_id: "TEST_PATH".into(),
+                participants: parts.iter().map(|p| p.puuid.clone()).collect(),
+            },
+            info: MatchInfo {
+                game_duration: 1800,
+                game_mode: "CLASSIC".into(),
+                participants: parts,
+            },
+        };
+
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        let path = report
+            .findings
+            .iter()
+            .find(|f| f.category == "pathing")
+            .expect("a pathing finding");
+        assert!(path.summary.contains("Started blue side"));
+        assert!(path.summary.contains("Blue Buff → Gromp → Wolves → Raptors"));
+        assert!(path.summary.contains("high confidence"));
+    }
+
+    #[test]
+    fn pathing_is_noop_for_non_junglers() {
+        let parts = vec![participant(1, "Jax", 100, "TOP")];
+        let (m, tl) = game(parts, vec![]);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert_eq!(count(&report, "pathing"), 0);
     }
 
     #[test]
