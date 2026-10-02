@@ -15,6 +15,12 @@
       "iqr": 14.0,
       "lower_is_better": false,
       "outcome_weight": 0.7
+    },
+    "kill_participation": {
+      "p50": 0.55,
+      "iqr": 0.18,
+      "lower_is_better": false,
+      "outcome_weight": 0.6
     }
   }
 }

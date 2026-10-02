@@ -85,7 +85,14 @@ pub fn analyze(
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
     // them and say so rather than emitting garbage.
     if me.champion_name.eq_ignore_ascii_case(&bench.champion) && me.team_position == bench.role {
-        extract_benchmark_diffs(&mut findings, me, tl, my_id, bench);
+        let team_kills: i64 = m
+            .info
+            .participants
+            .iter()
+            .filter(|p| p.team_id == my_team)
+            .map(|p| p.kills)
+            .sum();
+        extract_benchmark_diffs(&mut findings, me, tl, my_id, team_kills, bench);
     } else {
         findings.push(Finding {
             category: "note".into(),
@@ -275,6 +282,7 @@ fn extract_benchmark_diffs(
     me: &ingest::Participant,
     tl: &Timeline,
     my_id: i64,
+    team_kills: i64,
     bench: &Benchmark,
 ) {
     diff_metric(
@@ -291,6 +299,17 @@ fn extract_benchmark_diffs(
             "cs_at_10",
             cs10 as f64,
             format!("{cs10} CS at 10:00"),
+        );
+    }
+    // Kill participation: share of your team's kills you were part of.
+    if team_kills > 0 {
+        let kp = (me.kills + me.assists) as f64 / team_kills as f64;
+        diff_metric(
+            findings,
+            bench,
+            "kill_participation",
+            kp,
+            format!("{:.0}% kill participation", kp * 100.0),
         );
     }
 }
@@ -318,8 +337,7 @@ fn diff_metric(
             impact,
             timestamp_ms: None,
             summary: format!(
-                "{label} — vs Bronze-Jax median {:.0} ({:+.1} IQR)",
-                mb.p50,
+                "{label} — {:+.1} IQR vs the Bronze-Jax median",
                 (value - mb.p50) / mb.iqr
             ),
         });
@@ -931,12 +949,25 @@ mod tests {
         (m, tl)
     }
 
+    fn metric(p50: f64, iqr: f64, lower_is_better: bool, w: f64) -> MetricBench {
+        MetricBench {
+            p50,
+            iqr,
+            lower_is_better,
+            outcome_weight: w,
+        }
+    }
+
     fn jax_bucket() -> Benchmark {
+        let mut metrics = HashMap::new();
+        metrics.insert("deaths".into(), metric(6.0, 3.0, true, 1.0));
+        metrics.insert("cs_at_10".into(), metric(62.0, 14.0, false, 0.7));
+        metrics.insert("kill_participation".into(), metric(0.55, 0.18, false, 0.6));
         Benchmark {
             champion: "Jax".into(),
             rank: "BRONZE".into(),
             role: "JUNGLE".into(),
-            metrics: HashMap::new(),
+            metrics,
         }
     }
 
@@ -1096,6 +1127,25 @@ mod tests {
         let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
         assert_eq!(count(&report, "item"), 0);
         assert_eq!(count(&report, "skill"), 0);
+    }
+
+    #[test]
+    fn low_kill_participation_is_flagged() {
+        let me = Participant {
+            kills: 1,
+            assists: 1,
+            ..participant(1, "Jax", 100, "JUNGLE")
+        };
+        let mate = Participant {
+            kills: 10,
+            ..participant(2, "Lux", 100, "MIDDLE")
+        };
+        let (m, tl) = game(vec![me, mate], vec![]);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert!(
+            report.findings.iter().any(|f| f.summary.contains("kill participation")),
+            "2 of 11 team kills should flag low KP"
+        );
     }
 
     #[test]
