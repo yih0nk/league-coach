@@ -81,6 +81,7 @@ pub fn analyze(
     extract_pathing(&mut findings, me, tl, my_id);
     extract_gank_opportunities(&mut findings, m, tl, me, my_id, my_team);
     extract_jungle_gold_diff(&mut findings, m, tl, me, my_id, my_team);
+    extract_vision(&mut findings, tl, my_id);
 
     // Benchmark diffs are only meaningful when the game matches the bucket
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
@@ -313,6 +314,47 @@ fn extract_benchmark_diffs(
             format!("{:.0}% kill participation", kp * 100.0),
         );
     }
+    let (placed, _, _) = vision_counts(tl, my_id);
+    diff_metric(
+        findings,
+        bench,
+        "wards_placed",
+        placed as f64,
+        format!("{placed} wards placed"),
+    );
+}
+
+/// (wards placed, wards cleared, control wards placed) by us.
+fn vision_counts(tl: &Timeline, my_id: i64) -> (i64, i64, i64) {
+    let (mut placed, mut killed, mut control) = (0, 0, 0);
+    for e in tl.info.frames.iter().flat_map(|f| &f.events) {
+        match e.kind.as_str() {
+            "WARD_PLACED" if e.creator_id == Some(my_id) => {
+                placed += 1;
+                if e.ward_type.as_deref() == Some("CONTROL_WARD") {
+                    control += 1;
+                }
+            }
+            "WARD_KILL" if e.killer_id == Some(my_id) => killed += 1,
+            _ => {}
+        }
+    }
+    (placed, killed, control)
+}
+
+/// Context line on vision, always shown (impact 0 — the ranked leak, if any,
+/// comes from the wards_placed benchmark diff).
+fn extract_vision(findings: &mut Vec<Finding>, tl: &Timeline, my_id: i64) {
+    let (placed, killed, control) = vision_counts(tl, my_id);
+    if placed == 0 && killed == 0 {
+        return;
+    }
+    findings.push(Finding {
+        category: "vision".into(),
+        impact: 0.0,
+        timestamp_ms: None,
+        summary: format!("Vision: {placed} wards placed ({control} control), {killed} cleared"),
+    });
 }
 
 fn diff_metric(
@@ -912,6 +954,8 @@ mod tests {
             participant_id: None,
             item_id: None,
             skill_slot: None,
+            creator_id: None,
+            ward_type: None,
         }
     }
 
@@ -946,6 +990,21 @@ mod tests {
             participant_id: Some(pid),
             skill_slot: Some(slot),
             ..event("SKILL_LEVEL_UP", ts)
+        }
+    }
+
+    fn ward_placed(ts: i64, creator: i64, wtype: Option<&str>) -> Event {
+        Event {
+            creator_id: Some(creator),
+            ward_type: wtype.map(Into::into),
+            ..event("WARD_PLACED", ts)
+        }
+    }
+
+    fn ward_kill(ts: i64, killer: i64) -> Event {
+        Event {
+            killer_id: Some(killer),
+            ..event("WARD_KILL", ts)
         }
     }
 
@@ -1033,6 +1092,7 @@ mod tests {
         metrics.insert("deaths".into(), metric(6.0, 3.0, true, 1.0));
         metrics.insert("cs_at_10".into(), metric(62.0, 14.0, false, 0.7));
         metrics.insert("kill_participation".into(), metric(0.55, 0.18, false, 0.6));
+        metrics.insert("wards_placed".into(), metric(10.0, 5.0, false, 0.4));
         Benchmark {
             champion: "Jax".into(),
             rank: "BRONZE".into(),
@@ -1224,6 +1284,21 @@ mod tests {
             events: vec![],
             participant_frames,
         }
+    }
+
+    #[test]
+    fn vision_counts_wards_placed_cleared_and_control() {
+        let parts = vec![participant(1, "Jax", 100, "JUNGLE")];
+        let events = vec![
+            ward_placed(60_000, 1, Some("YELLOW_TRINKET")),
+            ward_placed(120_000, 1, Some("CONTROL_WARD")),
+            ward_placed(180_000, 1, None),
+            ward_kill(200_000, 1),
+        ];
+        let (m, tl) = game(parts, events);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        let v = report.findings.iter().find(|f| f.category == "vision").unwrap();
+        assert!(v.summary.contains("3 wards placed (1 control), 1 cleared"), "got: {}", v.summary);
     }
 
     #[test]

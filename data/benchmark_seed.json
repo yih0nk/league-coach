@@ -21,6 +21,12 @@
       "iqr": 0.18,
       "lower_is_better": false,
       "outcome_weight": 0.6
+    },
+    "wards_placed": {
+      "p50": 10.0,
+      "iqr": 5.0,
+      "lower_is_better": false,
+      "outcome_weight": 0.4
     }
   }
 }
