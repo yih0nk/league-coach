@@ -159,11 +159,16 @@ fn extract_kills(
             } else {
                 ""
             };
+            let side = side_label(my_team, &e.position);
             findings.push(Finding {
                 category: "death".into(),
                 impact: 1.0,
                 timestamp_ms: Some(e.timestamp),
-                summary: format!("Died at {}{}{ctx}", clock(e.timestamp), pos_str(&e.position)),
+                summary: format!(
+                    "Died at {}{}{side}{ctx}",
+                    clock(e.timestamp),
+                    pos_str(&e.position)
+                ),
             });
         }
 
@@ -760,6 +765,28 @@ fn pos_str(p: &Option<Position>) -> String {
     }
 }
 
+/// Which half of the map a death happened on, relative to your base. A coarse
+/// but honest read on overextension (per-minute data can't do finer).
+fn side_label(my_team: i64, pos: &Option<Position>) -> String {
+    let Some(p) = pos else {
+        return String::new();
+    };
+    let diag = p.x + p.y;
+    if (diag - MAP_CENTER).abs() < 2500 {
+        return " — near mid/river".into();
+    }
+    let on_our_side = if my_team == 100 {
+        diag < MAP_CENTER
+    } else {
+        diag > MAP_CENTER
+    };
+    if on_our_side {
+        " — on your side".into()
+    } else {
+        " — deep on the enemy side".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,6 +1081,19 @@ mod tests {
         let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
         assert_eq!(count(&report, "item"), 0);
         assert_eq!(count(&report, "skill"), 0);
+    }
+
+    #[test]
+    fn death_is_labeled_with_map_side() {
+        let parts = vec![participant(1, "Jax", 100, "JUNGLE")];
+        let death = Event {
+            position: Some(Position { x: 13_000, y: 13_000 }), // far into red territory
+            ..kill(400_000, 6, 1)
+        };
+        let (m, tl) = game(parts, vec![death]);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        let d = report.findings.iter().find(|f| f.category == "death").unwrap();
+        assert!(d.summary.contains("deep on the enemy side"), "got: {}", d.summary);
     }
 
     #[test]
