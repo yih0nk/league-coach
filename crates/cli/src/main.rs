@@ -1,6 +1,10 @@
-//! League Coach CLI — Day-1 thin slice.
+//! League Coach CLI.
 //!
-//! Usage: `league-coach "GameName#TAG" [match_index]`
+//! Usage:
+//!   league-coach "GameName#TAG" [match_index]   review one game (default: most recent)
+//!   league-coach "GameName#TAG" --list          list your last 20 games with indexes
+//!   league-coach "GameName#TAG" [index] --json   print the leak report as JSON
+//!
 //!   RIOT_API_KEY       (required) Riot dev/personal key
 //!   ANTHROPIC_API_KEY  (optional) enables the coached review
 
@@ -17,11 +21,18 @@ async fn main() -> Result<()> {
     // Load a local .env if present; real environment variables still win.
     let _ = dotenvy::dotenv();
 
-    let mut args = std::env::args().skip(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let riot_id = args
-        .next()
-        .context("usage: league-coach \"GameName#TAG\" [match_index]")?;
-    let idx: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        .first()
+        .context("usage: league-coach \"GameName#TAG\" [match_index] [--list|--json]")?;
+    let list = args.iter().any(|a| a == "--list");
+    let json = args.iter().any(|a| a == "--json");
+    let idx: usize = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     let (name, tag) = riot_id
         .split_once('#')
@@ -32,12 +43,18 @@ async fn main() -> Result<()> {
 
     let account = client.account_by_riot_id(name, tag).await?;
     let ids = client.match_ids(&account.puuid, 20).await?;
-    println!("Found {} recent matches for {name}#{tag}", ids.len());
 
+    if list {
+        return list_matches(&client, &account.puuid, &ids, name, tag).await;
+    }
+
+    println!("Found {} recent matches for {name}#{tag}", ids.len());
     let match_id = ids
         .get(idx)
         .with_context(|| format!("no match at index {idx} (have {})", ids.len()))?;
-    println!("Reviewing {match_id}\n");
+    if !json {
+        println!("Reviewing {match_id}\n");
+    }
 
     let m = client.get_match(match_id).await?;
     let tl = client.get_timeline(match_id).await?;
@@ -45,6 +62,11 @@ async fn main() -> Result<()> {
     let bench: analyzer::Benchmark =
         serde_json::from_str(SEED_BENCHMARK).context("failed to parse seed benchmark")?;
     let report = analyzer::analyze(&account.puuid, &m, &tl, &bench)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
 
     print_report(&report);
 
@@ -56,6 +78,41 @@ async fn main() -> Result<()> {
         Err(_) => println!("\n(set ANTHROPIC_API_KEY for a coached review)"),
     }
 
+    Ok(())
+}
+
+/// List the last 20 games with champion, role, result, and KDA so you can pick
+/// the index to review.
+async fn list_matches(
+    client: &ingest::RiotClient,
+    puuid: &str,
+    ids: &[String],
+    name: &str,
+    tag: &str,
+) -> Result<()> {
+    println!("Last {} games for {name}#{tag}:\n", ids.len());
+    for (i, id) in ids.iter().enumerate() {
+        match client.get_match(id).await {
+            Ok(m) => {
+                if let Some(me) = m.info.participants.iter().find(|p| p.puuid == puuid) {
+                    println!(
+                        "  {i:>2}  {:<12} {:<8} {:<4} {}/{}/{}",
+                        me.champion_name,
+                        if me.team_position.is_empty() {
+                            "-"
+                        } else {
+                            &me.team_position
+                        },
+                        if me.win { "WIN" } else { "LOSS" },
+                        me.kills,
+                        me.deaths,
+                        me.assists,
+                    );
+                }
+            }
+            Err(e) => println!("  {i:>2}  {id}  (fetch failed: {e})"),
+        }
+    }
     Ok(())
 }
 
@@ -73,6 +130,6 @@ fn print_report(report: &analyzer::LeakReport) {
             .timestamp_ms
             .map(|ms| format!(" [{}:{:02}]", ms / 60_000, (ms % 60_000) / 1000))
             .unwrap_or_default();
-        println!("  ({:>4.1}) {:<10}{ts} {}", f.impact, f.category, f.summary);
+        println!("  ({:>4.1}) {:<16}{ts} {}", f.impact, f.category, f.summary);
     }
 }
