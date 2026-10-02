@@ -16,8 +16,22 @@ pub struct LeakReport {
     pub role: String,
     pub win: bool,
     pub kda: String,
+    /// At-a-glance numbers (for the scorecard UI / JSON consumers).
+    pub scorecard: Scorecard,
     /// Findings, sorted by `impact` descending.
     pub findings: Vec<Finding>,
+}
+
+/// Compact headline stats, independent of the ranked findings.
+#[derive(Debug, Serialize)]
+pub struct Scorecard {
+    pub kills: i64,
+    pub deaths: i64,
+    pub assists: i64,
+    pub kill_participation: Option<f64>,
+    pub cs_at_10: Option<i64>,
+    pub wards_placed: i64,
+    pub jungle_gold_diff_15: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,6 +88,14 @@ pub fn analyze(
         .map(|p| (p.participant_id, (p.team_position.clone(), p.team_id)))
         .collect();
 
+    let team_kills: i64 = m
+        .info
+        .participants
+        .iter()
+        .filter(|p| p.team_id == my_team)
+        .map(|p| p.kills)
+        .sum();
+
     let mut findings = Vec::new();
     extract_kills(&mut findings, tl, my_id, my_team, &by_id);
     extract_objectives(&mut findings, tl, my_id, my_team, &by_id);
@@ -87,13 +109,6 @@ pub fn analyze(
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
     // them and say so rather than emitting garbage.
     if me.champion_name.eq_ignore_ascii_case(&bench.champion) && me.team_position == bench.role {
-        let team_kills: i64 = m
-            .info
-            .participants
-            .iter()
-            .filter(|p| p.team_id == my_team)
-            .map(|p| p.kills)
-            .sum();
         extract_benchmark_diffs(&mut findings, me, tl, my_id, team_kills, bench);
     } else {
         findings.push(Finding {
@@ -113,11 +128,32 @@ pub fn analyze(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    let enemy_jungle_gold = m
+        .info
+        .participants
+        .iter()
+        .find(|p| p.team_id != my_team && p.team_position == "JUNGLE")
+        .and_then(|e| gold_at(tl, e.participant_id, 15));
+    let scorecard = Scorecard {
+        kills: me.kills,
+        deaths: me.deaths,
+        assists: me.assists,
+        kill_participation: (team_kills > 0)
+            .then(|| (me.kills + me.assists) as f64 / team_kills as f64),
+        cs_at_10: cs_at(tl, my_id, 10),
+        wards_placed: vision_counts(tl, my_id).0,
+        jungle_gold_diff_15: match (gold_at(tl, my_id, 15), enemy_jungle_gold) {
+            (Some(mine), Some(theirs)) => Some(mine - theirs),
+            _ => None,
+        },
+    };
+
     Ok(LeakReport {
         champion: me.champion_name.clone(),
         role: me.team_position.clone(),
         win: me.win,
         kda: format!("{}/{}/{}", me.kills, me.deaths, me.assists),
+        scorecard,
         findings,
     })
 }
@@ -1284,6 +1320,25 @@ mod tests {
             events: vec![],
             participant_frames,
         }
+    }
+
+    #[test]
+    fn scorecard_summarizes_headline_stats() {
+        let me = Participant {
+            kills: 2,
+            deaths: 1,
+            assists: 3,
+            ..participant(1, "Jax", 100, "JUNGLE")
+        };
+        let mate = Participant {
+            kills: 8,
+            ..participant(2, "Lux", 100, "MIDDLE")
+        };
+        let (m, tl) = game(vec![me, mate], vec![]);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert_eq!(report.scorecard.kills, 2);
+        assert_eq!(report.scorecard.deaths, 1);
+        assert_eq!(report.scorecard.kill_participation, Some(0.5)); // (2+3)/10
     }
 
     #[test]

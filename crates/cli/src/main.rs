@@ -124,7 +124,18 @@ fn print_report(report: &analyzer::LeakReport) {
         if report.win { "WIN" } else { "LOSS" },
         report.kda,
     );
-    println!("{} findings:\n", report.findings.len());
+    let s = &report.scorecard;
+    let kp = s
+        .kill_participation
+        .map(|v| format!("{:.0}%", v * 100.0))
+        .unwrap_or_else(|| "–".into());
+    let cs = s.cs_at_10.map(|v| v.to_string()).unwrap_or_else(|| "–".into());
+    let gd = s
+        .jungle_gold_diff_15
+        .map(|v| format!("{v:+}"))
+        .unwrap_or_else(|| "–".into());
+    println!("KP {kp} | CS@10 {cs} | wards {} | jg gold@15 {gd}", s.wards_placed);
+    println!("\n{} findings:\n", report.findings.len());
     for f in &report.findings {
         let ts = f
             .timestamp_ms
