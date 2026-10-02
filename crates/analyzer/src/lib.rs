@@ -79,6 +79,7 @@ pub fn analyze(
     extract_objectives(&mut findings, tl, my_id, my_team, &by_id);
     extract_jax_timing(&mut findings, me, tl, my_id);
     extract_pathing(&mut findings, me, tl, my_id);
+    extract_gank_opportunities(&mut findings, m, tl, me, my_id, my_team);
 
     // Benchmark diffs are only meaningful when the game matches the bucket
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
@@ -521,6 +522,108 @@ fn extract_pathing(findings: &mut Vec<Finding>, me: &ingest::Participant, tl: &T
             route.join(" → ")
         ),
     });
+}
+
+// Proactive-gank window tuning.
+const GANK_WINDOW_START_MS: i64 = 240_000; // 4:00
+const GANK_WINDOW_END_MS: i64 = 900_000; // 15:00
+const MAP_CENTER: i64 = 14_870; // x+y of mid on the main diagonal
+const OVEREXT_MARGIN: i64 = 3_000; // how far past mid counts as overextended
+const GANK_REACH: f64 = 4_000.0; // how close you must be to punish
+const CONVERT_WINDOW_MS: i64 = 120_000; // a gank "converts" if the kill lands within this
+const GANK_DEDUP_MS: i64 = 180_000; // don't re-flag the same lane within this
+
+/// Proactive gank decisions: enemy laners who were overextended onto your side
+/// while you were close enough to punish, but no kill followed.
+///
+/// Deliberately conservative. Per-minute frames + no flash/HP data mean this
+/// can only honestly flag the clearest windows, so it reports observations
+/// ("X was overextended and you were nearby"), not confident prescriptions.
+fn extract_gank_opportunities(
+    findings: &mut Vec<Finding>,
+    m: &Match,
+    tl: &Timeline,
+    me: &ingest::Participant,
+    my_id: i64,
+    my_team: i64,
+) {
+    if me.team_position != "JUNGLE" {
+        return;
+    }
+
+    let enemy_laners: Vec<(i64, &str)> = m
+        .info
+        .participants
+        .iter()
+        .filter(|p| p.team_id != my_team && is_lane(&p.team_position))
+        .map(|p| (p.participant_id, p.team_position.as_str()))
+        .collect();
+
+    let mut last_flagged: HashMap<i64, i64> = HashMap::new();
+
+    for frame in &tl.info.frames {
+        if frame.timestamp < GANK_WINDOW_START_MS || frame.timestamp > GANK_WINDOW_END_MS {
+            continue;
+        }
+        let Some(me_pos) = frame.participant_frames.get(&my_id.to_string()) else {
+            continue;
+        };
+
+        for (eid, role) in &enemy_laners {
+            let Some(epos) = frame.participant_frames.get(&eid.to_string()) else {
+                continue;
+            };
+            if !enemy_overextended(my_team, &epos.position) {
+                continue;
+            }
+            if dist(&me_pos.position, &epos.position) > GANK_REACH {
+                continue;
+            }
+            // Dedup repeated frames of the same overextension.
+            if last_flagged
+                .get(eid)
+                .is_some_and(|t| frame.timestamp - t < GANK_DEDUP_MS)
+            {
+                continue;
+            }
+            last_flagged.insert(*eid, frame.timestamp);
+
+            // Did it convert into a kill on that laner shortly after?
+            let converted = kill_on_within(tl, *eid, frame.timestamp, CONVERT_WINDOW_MS);
+            if !converted {
+                findings.push(Finding {
+                    category: "gank-opportunity".into(),
+                    impact: 0.25,
+                    timestamp_ms: Some(frame.timestamp),
+                    summary: format!(
+                        "{} was overextended at {} and you were nearby — no gank came of it",
+                        lane_name(role),
+                        clock(frame.timestamp)
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// True when `pos` is pushed past mid toward our team's base.
+fn enemy_overextended(my_team: i64, pos: &Position) -> bool {
+    let diag = pos.x + pos.y;
+    if my_team == 100 {
+        diag < MAP_CENTER - OVEREXT_MARGIN // pushed toward blue (bottom-left) base
+    } else {
+        diag > MAP_CENTER + OVEREXT_MARGIN // pushed toward red (top-right) base
+    }
+}
+
+/// Was `victim` killed within `window` ms after `from`?
+fn kill_on_within(tl: &Timeline, victim: i64, from: i64, window: i64) -> bool {
+    tl.info.frames.iter().flat_map(|f| &f.events).any(|e| {
+        e.kind == "CHAMPION_KILL"
+            && e.victim_id == Some(victim)
+            && e.timestamp >= from
+            && e.timestamp <= from + window
+    })
 }
 
 /// Nearest camp within `CAMP_RADIUS`, if any.
@@ -996,6 +1099,76 @@ mod tests {
         let (m, tl) = game(parts, vec![]);
         let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
         assert_eq!(count(&report, "pathing"), 0);
+    }
+
+    #[test]
+    fn flags_unconverted_overextension_as_missed_gank() {
+        let parts = vec![
+            participant(1, "Jax", 100, "JUNGLE"),  // us, blue side
+            participant(6, "Ahri", 200, "MIDDLE"), // enemy mid
+        ];
+        let m = Match {
+            metadata: MatchMetadata {
+                match_id: "TEST_GANK".into(),
+                participants: parts.iter().map(|p| p.puuid.clone()).collect(),
+            },
+            info: MatchInfo {
+                game_duration: 1800,
+                game_mode: "CLASSIC".into(),
+                participants: parts,
+            },
+        };
+        // 5:00 — enemy mid deep on our side (x+y = 10000), us right next to them.
+        let tl = Timeline {
+            info: TimelineInfo {
+                frame_interval: 60_000,
+                frames: vec![frame_at(
+                    300_000,
+                    &[(1, (6_000, 6_000)), (6, (5_000, 5_000))],
+                    vec![],
+                )],
+            },
+        };
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        let opp = report
+            .findings
+            .iter()
+            .find(|f| f.category == "gank-opportunity")
+            .expect("a missed-gank finding");
+        assert!(opp.summary.contains("mid lane"));
+        assert!(opp.summary.contains("overextended"));
+    }
+
+    #[test]
+    fn converted_overextension_is_not_flagged() {
+        let parts = vec![
+            participant(1, "Jax", 100, "JUNGLE"),
+            participant(6, "Ahri", 200, "MIDDLE"),
+        ];
+        let m = Match {
+            metadata: MatchMetadata {
+                match_id: "TEST_GANK2".into(),
+                participants: parts.iter().map(|p| p.puuid.clone()).collect(),
+            },
+            info: MatchInfo {
+                game_duration: 1800,
+                game_mode: "CLASSIC".into(),
+                participants: parts,
+            },
+        };
+        // Same overextension, but we kill the laner 20s later → converted.
+        let tl = Timeline {
+            info: TimelineInfo {
+                frame_interval: 60_000,
+                frames: vec![frame_at(
+                    300_000,
+                    &[(1, (6_000, 6_000)), (6, (5_000, 5_000))],
+                    vec![kill(320_000, 1, 6)],
+                )],
+            },
+        };
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert_eq!(count(&report, "gank-opportunity"), 0);
     }
 
     #[test]
