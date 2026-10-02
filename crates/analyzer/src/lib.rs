@@ -149,7 +149,22 @@ fn extract_kills(
         .filter(|e| e.kind == "CHAMPION_KILL")
         .collect();
 
-    let fights = detect_fights(&kills);
+    // A real teamfight has casualties on both teams; a one-sided snowball
+    // (you killing three people with no trade) is not a fight.
+    let fights: Vec<Fight> = detect_fights(&kills)
+        .into_iter()
+        .filter(|f| {
+            let mut teams = std::collections::HashSet::new();
+            for e in &kills {
+                if f.contains(e.timestamp) {
+                    if let Some(vt) = e.victim_id.and_then(|v| by_id.get(&v)).map(|(_, t)| *t) {
+                        teams.insert(vt);
+                    }
+                }
+            }
+            teams.len() >= 2
+        })
+        .collect();
     let in_fight = |ts: i64| fights.iter().any(|f| f.contains(ts));
 
     for e in &kills {
@@ -1081,6 +1096,26 @@ mod tests {
         let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
         assert_eq!(count(&report, "item"), 0);
         assert_eq!(count(&report, "skill"), 0);
+    }
+
+    #[test]
+    fn one_sided_snowball_is_not_a_teamfight() {
+        let parts = vec![
+            participant(1, "Jax", 100, "JUNGLE"),
+            participant(6, "Ahri", 200, "MIDDLE"),
+            participant(7, "Ezreal", 200, "BOTTOM"),
+            participant(8, "Garen", 200, "TOP"),
+        ];
+        // Three quick kills, all enemies, no trade back → a snowball, not a fight.
+        let events = vec![
+            kill(300_000, 1, 6),
+            kill(302_000, 1, 7),
+            kill(304_000, 1, 8),
+        ];
+        let (m, tl) = game(parts, events);
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        assert_eq!(count(&report, "teamfight"), 0, "no enemy trade = not a fight");
+        assert!(count(&report, "gank") >= 3, "they stay individual picks");
     }
 
     #[test]
