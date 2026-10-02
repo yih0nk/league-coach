@@ -80,6 +80,7 @@ pub fn analyze(
     extract_jax_timing(&mut findings, me, tl, my_id);
     extract_pathing(&mut findings, me, tl, my_id);
     extract_gank_opportunities(&mut findings, m, tl, me, my_id, my_team);
+    extract_jungle_gold_diff(&mut findings, m, tl, me, my_id, my_team);
 
     // Benchmark diffs are only meaningful when the game matches the bucket
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
@@ -754,6 +755,75 @@ fn objective_kind(monster_type: &str, sub_type: Option<&str>) -> Option<(String,
     }
 }
 
+/// Gold lead/deficit vs the enemy jungler at ~15:00 — the clearest read on
+/// whether you won the jungle matchup.
+fn extract_jungle_gold_diff(
+    findings: &mut Vec<Finding>,
+    m: &Match,
+    tl: &Timeline,
+    me: &ingest::Participant,
+    my_id: i64,
+    my_team: i64,
+) {
+    if me.team_position != "JUNGLE" {
+        return;
+    }
+    let Some(enemy) = m
+        .info
+        .participants
+        .iter()
+        .find(|p| p.team_id != my_team && p.team_position == "JUNGLE")
+    else {
+        return;
+    };
+
+    let minute = 15;
+    let (Some(mine), Some(theirs)) = (
+        gold_at(tl, my_id, minute),
+        gold_at(tl, enemy.participant_id, minute),
+    ) else {
+        return;
+    };
+    let diff = mine - theirs;
+
+    if diff < -1000 {
+        let impact = (diff.unsigned_abs() as f64 / 3000.0).min(1.0) * 0.5;
+        findings.push(Finding {
+            category: "jungle-matchup".into(),
+            impact,
+            timestamp_ms: Some(minute * 60_000),
+            summary: format!(
+                "Behind the enemy jungler ({}) by {} gold at 15:00",
+                enemy.champion_name, -diff
+            ),
+        });
+    } else {
+        findings.push(Finding {
+            category: "jungle-matchup".into(),
+            impact: 0.0,
+            timestamp_ms: Some(minute * 60_000),
+            summary: format!(
+                "{:+} gold vs the enemy jungler ({}) at 15:00",
+                diff, enemy.champion_name
+            ),
+        });
+    }
+}
+
+/// A participant's total gold at the frame nearest `minute`.
+fn gold_at(tl: &Timeline, id: i64, minute: i64) -> Option<i64> {
+    let target = minute * 60_000;
+    let frame = tl
+        .info
+        .frames
+        .iter()
+        .min_by_key(|f| (f.timestamp - target).abs())?;
+    frame
+        .participant_frames
+        .get(&id.to_string())
+        .map(|pf| pf.total_gold)
+}
+
 /// A participant's position at the frame nearest `ts`.
 fn position_at(tl: &Timeline, id: i64, ts: i64) -> Option<Position> {
     let frame = tl
@@ -1127,6 +1197,66 @@ mod tests {
         let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
         assert_eq!(count(&report, "item"), 0);
         assert_eq!(count(&report, "skill"), 0);
+    }
+
+    /// A frame at `ts` giving each `(id, total_gold)` that gold.
+    fn frame_gold(ts: i64, golds: &[(i64, i64)]) -> Frame {
+        let participant_frames = golds
+            .iter()
+            .map(|(id, g)| {
+                (
+                    id.to_string(),
+                    ParticipantFrame {
+                        participant_id: *id,
+                        position: Position { x: 0, y: 0 },
+                        current_gold: *g,
+                        total_gold: *g,
+                        level: 0,
+                        xp: 0,
+                        minions_killed: 0,
+                        jungle_minions_killed: 0,
+                    },
+                )
+            })
+            .collect();
+        Frame {
+            timestamp: ts,
+            events: vec![],
+            participant_frames,
+        }
+    }
+
+    #[test]
+    fn jungle_gold_deficit_is_flagged() {
+        let parts = vec![
+            participant(1, "Jax", 100, "JUNGLE"),
+            participant(6, "Elise", 200, "JUNGLE"),
+        ];
+        let m = Match {
+            metadata: MatchMetadata {
+                match_id: "TEST_GOLD".into(),
+                participants: parts.iter().map(|p| p.puuid.clone()).collect(),
+            },
+            info: MatchInfo {
+                game_duration: 1800,
+                game_mode: "CLASSIC".into(),
+                participants: parts,
+            },
+        };
+        let tl = Timeline {
+            info: TimelineInfo {
+                frame_interval: 60_000,
+                frames: vec![frame_gold(900_000, &[(1, 5_000), (6, 8_000)])],
+            },
+        };
+        let report = analyze("p1", &m, &tl, &jax_bucket()).unwrap();
+        let gd = report
+            .findings
+            .iter()
+            .find(|f| f.category == "jungle-matchup")
+            .unwrap();
+        assert!(gd.summary.contains("Behind the enemy jungler (Elise) by 3000"));
+        assert!(gd.impact > 0.0);
     }
 
     #[test]
