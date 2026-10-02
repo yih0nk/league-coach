@@ -222,4 +222,10 @@ pub struct Event {
     /// Ability leveled (SKILL_LEVEL_UP): 1=Q, 2=W, 3=E, 4=R.
     #[serde(default)]
     pub skill_slot: Option<i64>,
+    /// Who placed a ward (WARD_PLACED). Ward events carry no coordinates.
+    #[serde(default)]
+    pub creator_id: Option<i64>,
+    /// Ward kind (WARD_PLACED): e.g. YELLOW_TRINKET, CONTROL_WARD, SIGHT_WARD.
+    #[serde(default)]
+    pub ward_type: Option<String>,
 }
