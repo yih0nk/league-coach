@@ -27,6 +27,7 @@ async fn main() -> Result<()> {
         .context("usage: league-coach \"GameName#TAG\" [match_index] [--list|--json]")?;
     let list = args.iter().any(|a| a == "--list");
     let json = args.iter().any(|a| a == "--json");
+    let no_roast = args.iter().any(|a| a == "--no-roast");
     let idx: usize = args
         .iter()
         .skip(1)
@@ -68,14 +69,24 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let anthropic_key = std::env::var("ANTHROPIC_API_KEY").ok();
+
+    // Roast first — the funny hook before the real coaching.
+    if let Some(key) = &anthropic_key {
+        if !no_roast {
+            println!("─── Roast ───\n");
+            println!("{}\n", narrate::roast(key, &report).await?);
+        }
+    }
+
     print_report(&report);
 
-    match std::env::var("ANTHROPIC_API_KEY") {
-        Ok(key) => {
+    match &anthropic_key {
+        Some(key) => {
             println!("\n─── Coach ───\n");
-            println!("{}", narrate::coach(&key, &report).await?);
+            println!("{}", narrate::coach(key, &report).await?);
         }
-        Err(_) => println!("\n(set ANTHROPIC_API_KEY for a coached review)"),
+        None => println!("\n(set ANTHROPIC_API_KEY for a roast + coached review)"),
     }
 
     Ok(())
