@@ -88,13 +88,9 @@ pub fn analyze(
         .map(|p| (p.participant_id, (p.team_position.clone(), p.team_id)))
         .collect();
 
-    let team_kills: i64 = m
-        .info
-        .participants
-        .iter()
-        .filter(|p| p.team_id == my_team)
-        .map(|p| p.kills)
-        .sum();
+    // Single source of truth for the benchmarked scalar metrics.
+    let metrics = compute_metrics(our_puuid, m, tl)
+        .ok_or_else(|| anyhow::anyhow!("puuid {our_puuid} not found in match"))?;
 
     let mut findings = Vec::new();
     extract_kills(&mut findings, tl, my_id, my_team, &by_id);
@@ -109,7 +105,7 @@ pub fn analyze(
     // (champion + role). Otherwise the numbers are apples-to-oranges, so skip
     // them and say so rather than emitting garbage.
     if me.champion_name.eq_ignore_ascii_case(&bench.champion) && me.team_position == bench.role {
-        extract_benchmark_diffs(&mut findings, me, tl, my_id, team_kills, bench);
+        extract_benchmark_diffs(&mut findings, &metrics, bench);
     } else {
         findings.push(Finding {
             category: "note".into(),
@@ -138,10 +134,9 @@ pub fn analyze(
         kills: me.kills,
         deaths: me.deaths,
         assists: me.assists,
-        kill_participation: (team_kills > 0)
-            .then(|| (me.kills + me.assists) as f64 / team_kills as f64),
-        cs_at_10: cs_at(tl, my_id, 10),
-        wards_placed: vision_counts(tl, my_id).0,
+        kill_participation: metrics.values.get("kill_participation").copied(),
+        cs_at_10: metrics.values.get("cs_at_10").map(|v| *v as i64),
+        wards_placed: metrics.values.get("wards_placed").copied().unwrap_or(0.0) as i64,
         jungle_gold_diff_15: match (gold_at(tl, my_id, 15), enemy_jungle_gold) {
             (Some(mine), Some(theirs)) => Some(mine - theirs),
             _ => None,
@@ -315,49 +310,66 @@ fn detect_fights(kills: &[&ingest::Event]) -> Vec<Fight> {
 }
 
 /// Diff scalar metrics against the benchmark and emit ranked findings.
-fn extract_benchmark_diffs(
-    findings: &mut Vec<Finding>,
-    me: &ingest::Participant,
-    tl: &Timeline,
-    my_id: i64,
-    team_kills: i64,
-    bench: &Benchmark,
-) {
-    diff_metric(
-        findings,
-        bench,
-        "deaths",
-        me.deaths as f64,
-        format!("{} deaths", me.deaths),
-    );
+/// The scalar metrics for one game, keyed by metric name, plus the outcome.
+///
+/// The single source of truth for benchmarked metrics: the live path diffs this
+/// against a bucket, and the offline builder (M4) aggregates it over many games
+/// to *build* the bucket. Same code both directions → the comparison is honest.
+#[derive(Debug, Clone)]
+pub struct MetricSet {
+    pub win: bool,
+    pub values: std::collections::HashMap<String, f64>,
+}
+
+/// Compute the benchmarked scalar metrics for `puuid`'s game. `None` if the
+/// player is not in the match. A metric is absent when it can't be computed
+/// (e.g. the game ended before 10:00).
+pub fn compute_metrics(puuid: &str, m: &Match, tl: &Timeline) -> Option<MetricSet> {
+    let me = m.info.participants.iter().find(|p| p.puuid == puuid)?;
+    let my_id = me.participant_id;
+    let team_kills: i64 = m
+        .info
+        .participants
+        .iter()
+        .filter(|p| p.team_id == me.team_id)
+        .map(|p| p.kills)
+        .sum();
+
+    let mut values = std::collections::HashMap::new();
+    values.insert("deaths".into(), me.deaths as f64);
     if let Some(cs10) = cs_at(tl, my_id, 10) {
-        diff_metric(
-            findings,
-            bench,
-            "cs_at_10",
-            cs10 as f64,
-            format!("{cs10} CS at 10:00"),
-        );
+        values.insert("cs_at_10".into(), cs10 as f64);
     }
-    // Kill participation: share of your team's kills you were part of.
     if team_kills > 0 {
-        let kp = (me.kills + me.assists) as f64 / team_kills as f64;
-        diff_metric(
-            findings,
-            bench,
-            "kill_participation",
-            kp,
-            format!("{:.0}% kill participation", kp * 100.0),
+        values.insert(
+            "kill_participation".into(),
+            (me.kills + me.assists) as f64 / team_kills as f64,
         );
     }
-    let (placed, _, _) = vision_counts(tl, my_id);
-    diff_metric(
-        findings,
-        bench,
-        "wards_placed",
-        placed as f64,
-        format!("{placed} wards placed"),
-    );
+    values.insert("wards_placed".into(), vision_counts(tl, my_id).0 as f64);
+
+    Some(MetricSet {
+        win: me.win,
+        values,
+    })
+}
+
+/// Coaching label for a metric value.
+fn label_for(key: &str, v: f64) -> String {
+    match key {
+        "deaths" => format!("{} deaths", v as i64),
+        "cs_at_10" => format!("{} CS at 10:00", v as i64),
+        "kill_participation" => format!("{:.0}% kill participation", v * 100.0),
+        "wards_placed" => format!("{} wards placed", v as i64),
+        _ => format!("{key}: {v:.1}"),
+    }
+}
+
+/// Diff a game's metrics against the bucket, emitting ranked findings.
+fn extract_benchmark_diffs(findings: &mut Vec<Finding>, metrics: &MetricSet, bench: &Benchmark) {
+    for (key, &val) in &metrics.values {
+        diff_metric(findings, bench, key, val, label_for(key, val));
+    }
 }
 
 /// (wards placed, wards cleared, control wards placed) by us.
@@ -1320,6 +1332,26 @@ mod tests {
             events: vec![],
             participant_frames,
         }
+    }
+
+    #[test]
+    fn compute_metrics_exposes_scalar_values() {
+        let me = Participant {
+            kills: 2,
+            deaths: 4,
+            assists: 2,
+            ..participant(1, "Jax", 100, "JUNGLE")
+        };
+        let mate = Participant {
+            kills: 6,
+            ..participant(2, "Lux", 100, "MIDDLE")
+        };
+        let (m, tl) = game(vec![me, mate], vec![]);
+        let ms = compute_metrics("p1", &m, &tl).unwrap();
+        assert_eq!(ms.win, true);
+        assert_eq!(ms.values.get("deaths"), Some(&4.0));
+        assert_eq!(ms.values.get("kill_participation"), Some(&0.5)); // (2+2)/8
+        assert!(compute_metrics("missing", &m, &tl).is_none());
     }
 
     #[test]
