@@ -46,7 +46,7 @@ pub struct Finding {
 
 /// Benchmark distribution for one rank × champion bucket. In Day 1 this is a
 /// hand-seeded file; the offline builder replaces it with real percentiles.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Benchmark {
     pub champion: String,
     pub rank: String,
