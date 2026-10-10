@@ -8,12 +8,14 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 const DEFAULT_ROUTE: &str = "americas";
+const DEFAULT_PLATFORM: &str = "na1";
 
 /// A thin, typed wrapper over the Riot HTTP API.
 pub struct RiotClient {
     http: reqwest::Client,
     api_key: String,
     route: String,
+    platform: String,
 }
 
 impl RiotClient {
@@ -22,6 +24,7 @@ impl RiotClient {
             http: reqwest::Client::new(),
             api_key: api_key.into(),
             route: DEFAULT_ROUTE.to_string(),
+            platform: DEFAULT_PLATFORM.to_string(),
         }
     }
 
@@ -29,6 +32,49 @@ impl RiotClient {
     pub fn with_route(mut self, route: impl Into<String>) -> Self {
         self.route = route.into();
         self
+    }
+
+    /// Override the platform host (`na1`, `euw1`, `kr`, ...) for ranked/summoner APIs.
+    pub fn with_platform(mut self, platform: impl Into<String>) -> Self {
+        self.platform = platform.into();
+        self
+    }
+
+    /// One page (up to 205) of ranked solo-queue players in a tier+division.
+    pub async fn league_entries(
+        &self,
+        tier: &str,
+        division: &str,
+        page: u32,
+    ) -> Result<Vec<LeagueEntry>> {
+        let url = format!(
+            "https://{}.api.riotgames.com/lol/league/v4/entries/RANKED_SOLO_5x5/{}/{}?page={}",
+            self.platform, tier, division, page,
+        );
+        self.get(&url).await
+    }
+
+    /// Resolve a summonerId to its puuid.
+    pub async fn summoner_puuid(&self, summoner_id: &str) -> Result<String> {
+        let url = format!(
+            "https://{}.api.riotgames.com/lol/summoner/v4/summoners/{}",
+            self.platform, summoner_id,
+        );
+        let s: Summoner = self.get(&url).await?;
+        Ok(s.puuid)
+    }
+
+    /// Ranked solo (tier, division) for a puuid, if they are ranked.
+    pub async fn rank_by_puuid(&self, puuid: &str) -> Result<Option<(String, String)>> {
+        let url = format!(
+            "https://{}.api.riotgames.com/lol/league/v4/entries/by-puuid/{}",
+            self.platform, puuid,
+        );
+        let entries: Vec<RankEntry> = self.get(&url).await?;
+        Ok(entries
+            .into_iter()
+            .find(|e| e.queue_type == "RANKED_SOLO_5x5")
+            .map(|e| (e.tier, e.rank)))
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
@@ -96,6 +142,29 @@ fn encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeagueEntry {
+    pub summoner_id: String,
+    /// Present on newer API responses; otherwise resolve via `summoner_puuid`.
+    #[serde(default)]
+    pub puuid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RankEntry {
+    pub queue_type: String,
+    pub tier: String,
+    pub rank: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summoner {
+    pub puuid: String,
 }
 
 #[derive(Debug, Deserialize)]
