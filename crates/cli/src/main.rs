@@ -60,8 +60,14 @@ async fn main() -> Result<()> {
     let m = client.get_match(match_id).await?;
     let tl = client.get_timeline(match_id).await?;
 
-    let bench: analyzer::Benchmark =
-        serde_json::from_str(SEED_BENCHMARK).context("failed to parse seed benchmark")?;
+    let bench = load_bucket(&client, &account.puuid, &m)
+        .await
+        .unwrap_or_else(|| {
+            serde_json::from_str(SEED_BENCHMARK).expect("seed benchmark parses")
+        });
+    if !json {
+        println!("Benchmark: {} {} {}\n", bench.rank, bench.champion, bench.role);
+    }
     let report = analyzer::analyze(&account.puuid, &m, &tl, &bench)?;
 
     if json {
@@ -125,6 +131,29 @@ async fn list_matches(
         }
     }
     Ok(())
+}
+
+/// Load the benchmark bucket matching the player's rank and the reviewed
+/// game's champion + role from `data/benchmarks/`. `None` → caller falls back
+/// to the embedded seed. Never fails the review on a rank-lookup error.
+async fn load_bucket(
+    client: &ingest::RiotClient,
+    puuid: &str,
+    m: &ingest::Match,
+) -> Option<analyzer::Benchmark> {
+    let me = m.info.participants.iter().find(|p| p.puuid == puuid)?;
+    let tier = match client.rank_by_puuid(puuid).await {
+        Ok(Some((tier, _div))) => tier,
+        _ => return None,
+    };
+    let path = format!(
+        "data/benchmarks/{}-{}-{}.json",
+        tier.to_lowercase(),
+        me.champion_name.to_lowercase(),
+        me.team_position.to_lowercase(),
+    );
+    let text = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 fn print_report(report: &analyzer::LeakReport) {
