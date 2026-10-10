@@ -6,6 +6,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 const DEFAULT_ROUTE: &str = "americas";
 const DEFAULT_PLATFORM: &str = "na1";
@@ -16,6 +17,7 @@ pub struct RiotClient {
     api_key: String,
     route: String,
     platform: String,
+    cache_dir: Option<PathBuf>,
 }
 
 impl RiotClient {
@@ -25,7 +27,16 @@ impl RiotClient {
             api_key: api_key.into(),
             route: DEFAULT_ROUTE.to_string(),
             platform: DEFAULT_PLATFORM.to_string(),
+            cache_dir: None,
         }
+    }
+
+    /// Cache immutable match/timeline responses as JSON under `dir`. Matches
+    /// never change once played, so a cached one is never re-fetched — the key
+    /// lever against the Riot rate limit and what makes bulk pulls resumable.
+    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
+        self
     }
 
     /// Override the regional route (`americas` | `asia` | `europe`).
@@ -77,7 +88,7 @@ impl RiotClient {
             .map(|e| (e.tier, e.rank)))
     }
 
-    async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
+    async fn get_raw(&self, url: &str) -> Result<String> {
         let resp = self
             .http
             .get(url)
@@ -90,6 +101,29 @@ impl RiotClient {
         if !status.is_success() {
             anyhow::bail!("Riot API returned {status} for {url}: {body}");
         }
+        Ok(body)
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
+        let body = self.get_raw(url).await?;
+        serde_json::from_str(&body).with_context(|| format!("failed to decode response from {url}"))
+    }
+
+    /// Fetch `url`, caching the raw JSON under `cache_dir/<key>.json` when a
+    /// cache dir is set. Only use for immutable resources (matches, timelines).
+    async fn cached_get<T: serde::de::DeserializeOwned>(&self, key: &str, url: &str) -> Result<T> {
+        let Some(dir) = &self.cache_dir else {
+            return self.get(url).await;
+        };
+        let path = dir.join(format!("{key}.json"));
+        if let Ok(s) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<T>(&s) {
+                return Ok(v);
+            }
+        }
+        let body = self.get_raw(url).await?;
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(&path, &body);
         serde_json::from_str(&body).with_context(|| format!("failed to decode response from {url}"))
     }
 
@@ -118,7 +152,7 @@ impl RiotClient {
             "https://{}.api.riotgames.com/lol/match/v5/matches/{}",
             self.route, match_id,
         );
-        self.get(&url).await
+        self.cached_get(match_id, &url).await
     }
 
     pub async fn get_timeline(&self, match_id: &str) -> Result<Timeline> {
@@ -126,7 +160,7 @@ impl RiotClient {
             "https://{}.api.riotgames.com/lol/match/v5/matches/{}/timeline",
             self.route, match_id,
         );
-        self.get(&url).await
+        self.cached_get(&format!("{match_id}-timeline"), &url).await
     }
 }
 
