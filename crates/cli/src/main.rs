@@ -28,6 +28,11 @@ async fn main() -> Result<()> {
     let list = args.iter().any(|a| a == "--list");
     let json = args.iter().any(|a| a == "--json");
     let no_roast = args.iter().any(|a| a == "--no-roast");
+    let bucket_override = args
+        .iter()
+        .position(|a| a == "--bucket")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
     let idx: usize = args
         .iter()
         .skip(1)
@@ -60,11 +65,16 @@ async fn main() -> Result<()> {
     let m = client.get_match(match_id).await?;
     let tl = client.get_timeline(match_id).await?;
 
-    let bench = load_bucket(&client, &account.puuid, &m)
-        .await
-        .unwrap_or_else(|| {
-            serde_json::from_str(SEED_BENCHMARK).expect("seed benchmark parses")
-        });
+    let bench = match &bucket_override {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read bucket {path}"))?;
+            serde_json::from_str(&text).with_context(|| format!("failed to parse bucket {path}"))?
+        }
+        None => load_bucket(&client, &account.puuid, &m)
+            .await
+            .unwrap_or_else(|| serde_json::from_str(SEED_BENCHMARK).expect("seed benchmark parses")),
+    };
     if !json {
         println!("Benchmark: {} {} {}\n", bench.rank, bench.champion, bench.role);
     }
