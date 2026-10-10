@@ -56,6 +56,25 @@ Jungle-focused extractors over the Match-V5 timeline:
 - **Vision** — wards placed / cleared / control
 - **Scorecard** — headline stats (KDA, KP, CS@10, wards, jungle gold diff)
 
-The benchmark is a hand-seeded Bronze-Jax bucket for now; real percentiles come
-from the offline builder (M4). The analyzer is a pure function — the LLM sees
-only the structured leak report, never the raw timeline.
+The analyzer is a pure function — the LLM sees only the structured leak report,
+never the raw timeline.
+
+## Benchmarks
+
+Each review is diffed against a **rank × champion × role bucket**. The CLI looks
+up your rank and loads `data/benchmarks/<tier>-<champ>-<role>.json`, falling back
+to the embedded hand-seeded Bronze-Jax bucket when none exists.
+
+Build a real bucket with the offline builder — it samples ranked games, runs the
+**same** `compute_metrics` as the live path over each, and writes real
+percentiles plus outcome weights learned from win/loss separation (Cohen's d):
+
+```bash
+# RIOT_API_KEY in .env; BENCH_DELAY_MS throttles requests (default 1300ms)
+cargo run -p bench-builder -- BRONZE Jax JUNGLE 200
+cargo run -p bench-builder -- GOLD   Jax JUNGLE 200
+```
+
+Matches are cached under `.cache/` (gitignored), so re-runs are fast and a dev
+key that expires mid-run can resume. Reusing the live analyzer guarantees the
+comparison is apples-to-apples.
