@@ -56,12 +56,92 @@ pub struct Benchmark {
     pub metrics: HashMap<String, MetricBench>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct MetricBench {
     pub p50: f64,
     pub iqr: f64,
     pub lower_is_better: bool,
     pub outcome_weight: f64,
+}
+
+/// Skip a metric whose bucket has fewer than this many samples.
+const MIN_METRIC_SAMPLES: usize = 5;
+
+/// Build a benchmark bucket from many games' metrics: real percentiles plus
+/// outcome weights learned from how strongly each metric separates wins from
+/// losses (Cohen's d). This is M4 — it replaces the hand-seeded numbers.
+pub fn build_benchmark(champion: &str, rank: &str, role: &str, samples: &[MetricSet]) -> Benchmark {
+    let mut keys = std::collections::BTreeSet::new();
+    for s in samples {
+        keys.extend(s.values.keys().cloned());
+    }
+
+    let mut metrics = HashMap::new();
+    for key in keys {
+        let paired: Vec<(f64, bool)> = samples
+            .iter()
+            .filter_map(|s| s.values.get(&key).map(|v| (*v, s.win)))
+            .collect();
+        if paired.len() < MIN_METRIC_SAMPLES {
+            continue;
+        }
+
+        let mut xs: Vec<f64> = paired.iter().map(|(v, _)| *v).collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = percentile(&xs, 0.50);
+        let iqr = (percentile(&xs, 0.75) - percentile(&xs, 0.25)).max(1e-6);
+
+        let wins: Vec<f64> = paired.iter().filter(|(_, w)| *w).map(|(v, _)| *v).collect();
+        let losses: Vec<f64> = paired.iter().filter(|(_, w)| !*w).map(|(v, _)| *v).collect();
+        let d = cohens_d(&wins, &losses); // winners minus losers
+
+        metrics.insert(
+            key,
+            MetricBench {
+                p50,
+                iqr,
+                lower_is_better: d < 0.0, // winners sit lower → lower is better
+                outcome_weight: d.abs().min(1.0),
+            },
+        );
+    }
+
+    Benchmark {
+        champion: champion.into(),
+        rank: rank.into(),
+        role: role.into(),
+        metrics,
+    }
+}
+
+/// Linear-interpolated percentile of a pre-sorted slice.
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = q * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Cohen's d (standardized mean difference) between two groups; 0 when either
+/// group is too small or has no spread.
+fn cohens_d(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() < 2 || b.len() < 2 {
+        return 0.0;
+    }
+    let mean = |x: &[f64]| x.iter().sum::<f64>() / x.len() as f64;
+    let (ma, mb) = (mean(a), mean(b));
+    let var = |x: &[f64], m: f64| x.iter().map(|v| (v - m).powi(2)).sum::<f64>() / (x.len() - 1) as f64;
+    let pooled = (((a.len() - 1) as f64 * var(a, ma) + (b.len() - 1) as f64 * var(b, mb))
+        / (a.len() + b.len() - 2) as f64)
+        .sqrt();
+    if pooled < 1e-9 {
+        return 0.0;
+    }
+    (ma - mb) / pooled
 }
 
 /// Analyze one game from the perspective of `our_puuid`.
@@ -1332,6 +1412,43 @@ mod tests {
             events: vec![],
             participant_frames,
         }
+    }
+
+    fn ms(win: bool, deaths: f64) -> MetricSet {
+        let mut values = std::collections::HashMap::new();
+        values.insert("deaths".to_string(), deaths);
+        MetricSet { win, values }
+    }
+
+    #[test]
+    fn percentile_interpolates() {
+        let xs = [0.0, 10.0, 20.0, 30.0, 40.0];
+        assert_eq!(percentile(&xs, 0.5), 20.0);
+        assert_eq!(percentile(&xs, 0.0), 0.0);
+        assert_eq!(percentile(&xs, 1.0), 40.0);
+    }
+
+    #[test]
+    fn build_benchmark_learns_direction_and_weight() {
+        let mut samples = Vec::new();
+        for v in [1.0, 2.0, 3.0, 2.0, 1.0] {
+            samples.push(ms(true, v)); // winners: few deaths
+        }
+        for v in [7.0, 8.0, 9.0, 8.0, 7.0] {
+            samples.push(ms(false, v)); // losers: many deaths
+        }
+        let b = build_benchmark("Jax", "BRONZE", "JUNGLE", &samples);
+        let m = b.metrics.get("deaths").expect("deaths metric");
+        assert!(m.lower_is_better, "winners died less → lower is better");
+        assert!(m.outcome_weight > 0.5, "clean separation → high weight");
+        assert!((m.p50 - 5.0).abs() < 1.0, "median between the groups");
+    }
+
+    #[test]
+    fn build_benchmark_skips_sparse_metrics() {
+        let samples = vec![ms(true, 2.0), ms(false, 8.0)]; // only 2 samples
+        let b = build_benchmark("Jax", "BRONZE", "JUNGLE", &samples);
+        assert!(b.metrics.get("deaths").is_none());
     }
 
     #[test]
