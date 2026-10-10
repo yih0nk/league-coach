@@ -1,0 +1,16 @@
+[package]
+name = "bench-builder"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "bench-builder"
+path = "src/main.rs"
+
+[dependencies]
+ingest = { path = "../ingest" }
+analyzer = { path = "../analyzer" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+dotenvy = { workspace = true }
